@@ -1,0 +1,19 @@
+target-version = "py312"
+line-length = 120
+
+[lint]
+select = [
+    "E", "W", "F",      # pycodestyle & pyflakes
+    "I",                # isort
+    "UP",               # pyupgrade
+    "B",                # flake8-bugbear
+    "SIM",              # flake8-simplify
+    "C4",               # flake8-comprehensions
+    "PIE",              # flake8-pie
+    "RET",              # flake8-return
+    "PERF",             # perflint
+    "ANN",              # flake8-annotations
+    "N",                # pep8-naming
+    "TC",               # flake8-type-checking
+    "RUF",              # ruff-specific
+]
