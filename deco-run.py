@@ -58,6 +58,7 @@ class PacketType(IntEnum):
 class Opcode(IntEnum):
     ALLOC = 0x0001
     FILE_READ = 0x00F0
+    FILE_WRITE = 0xC456
     RUN_COMMAND = 0xC505
 
 
@@ -166,7 +167,7 @@ class DecoTransport:
             payload: dict[str, Any] = {"config_version": int(time.time() * 1000)}
             if params is not None:
                 payload["params"] = params
-            body = json.dumps(payload, separators=(",", ":")).encode()
+            body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("latin-1")
         self._send(opcode, PacketType.PUSH, tx, body)
         data = bytearray()
         while True:
@@ -206,6 +207,9 @@ class DecoTransport:
             raise ValueError(f"reply carried no file data (is {path!r} a directory?): {result!r}")
         return result["data"].encode("latin-1")
 
+    def write_file(self, path: str, content: bytes) -> None:
+        self.call(Opcode.FILE_WRITE, {"file": path, "content": content.decode("latin-1")})
+
     def run_command(self, command: str) -> None:
         self.call(Opcode.RUN_COMMAND, {"ipaddr": f"127.0.0.1; {command} #", "port": "1"})
 
@@ -225,12 +229,43 @@ class DecoTransport:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="deco-run", description="Run a shell command on a compatible Deco")
-    ap.add_argument("command", help="shell command line to run on the device")
+    # Connection flags are global and come before the subcommand, so a shell
+    # shorthand works for every action, e.g.:
+    #     R="./deco-run.py --host 192.168.68.1 --email you@example.com"
+    #     $R run "uname -a"   /   $R put ./f /tmp/f   /   $R get /proc/mtd
+    ap = argparse.ArgumentParser(prog="deco-run", description="Run commands and move files on a compatible Deco")
     ap.add_argument("--host", default="192.168.68.1")
     ap.add_argument("--port", type=int, default=TMP_PORT)
     ap.add_argument("--email", required=True)
     ap.add_argument("--password-stdin", action="store_true", help="read the password from the first line of stdin")
+
+    sub = ap.add_subparsers(dest="action", required=True)
+
+    run = sub.add_parser("run", help="run a shell command on the device")
+    run.add_argument("command", help="shell command line to run on the device")
+    run.add_argument(
+        "--wait",
+        action="store_true",
+        help="launch the command detached and poll until it finishes, then print its "
+        "output and exit with its status (use for long commands: downloads, ubiformat)",
+    )
+    run.add_argument("--poll", type=float, default=3.0, metavar="SEC", help="--wait poll interval (default: 3)")
+    run.add_argument(
+        "--timeout",
+        type=float,
+        default=900.0,
+        metavar="SEC",
+        help="--wait give-up time; 0 waits forever (default: 900)",
+    )
+
+    get = sub.add_parser("get", help="read a file from the device")
+    get.add_argument("remote", help="path of the file to read on the device")
+    get.add_argument("local", nargs="?", help="local destination path (default: stdout)")
+
+    put = sub.add_parser("put", help="write a local file to the device")
+    put.add_argument("local", help="local source path, or - for stdin")
+    put.add_argument("remote", help="destination path on the device")
+
     return ap
 
 
@@ -249,19 +284,91 @@ def read_password(args: argparse.Namespace) -> str:
     return password
 
 
+def dispatch(args: argparse.Namespace, transport: DecoTransport) -> None:
+    if args.action == "run":
+        output = transport.run_command_capture(args.command)
+        sys.stdout.buffer.write(output)
+        sys.stdout.buffer.flush()
+    elif args.action == "get":
+        data = transport.read_file(args.remote)
+        if args.local is None:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        else:
+            with open(args.local, "wb") as fh:
+                fh.write(data)
+    elif args.action == "put":
+        if args.local == "-":
+            content = sys.stdin.buffer.read()
+        else:
+            with open(args.local, "rb") as fh:
+                content = fh.read()
+        transport.write_file(args.remote, content)
+
+
+def run_waited(args: argparse.Namespace, password: str) -> int:
+    """Launch a command detached and poll until it finishes.
+
+    `run` returns about a second after launch, before a long command (a 13 MB
+    download, ubiformat) is done. The Deco runs the injected command
+    independently of this TMP connection, so we start it, disconnect, then
+    reconnect every `--poll` seconds to read a status file that appears only
+    once the command exits. We print its captured output and return its status.
+    """
+    tag = uuid.uuid4().hex
+    log = f"/tmp/deco-run-{tag}.log"
+    status = f"/tmp/deco-run-{tag}.status"
+    # The command runs to completion regardless of its own exit code, and only
+    # then is the code written to `status` -- so the file's presence means done.
+    launch = f"rm -f {status}\n{{ {args.command}\n}} >{log} 2>&1\necho $? >{status}"
+
+    def session() -> Any:  # noqa: ANN401 - contextmanager of DecoTransport
+        return DecoTransport.connect(args.host, args.email, password, args.port)
+
+    with session() as t:
+        t.run_command(launch)
+    print(f"deco-run: launched; polling every {args.poll:g}s", file=sys.stderr)
+
+    start = time.monotonic()
+    while True:
+        time.sleep(args.poll)
+        with session() as t:
+            raw = read_status_file(t, status)
+            if raw is not None:
+                output = t.read_file(log)
+                t.run_command(f"rm -f {log} {status}")
+                break
+        if args.timeout and time.monotonic() - start > args.timeout:
+            sys.exit(f"error: command still running after {args.timeout:g}s (status file {status} on the device)")
+
+    sys.stdout.buffer.write(output)
+    sys.stdout.buffer.flush()
+    code = raw.decode("latin-1").split()
+    return int(code[0]) if code and code[0].lstrip("-").isdigit() else 0
+
+
+def read_status_file(transport: DecoTransport, path: str) -> bytes | None:
+    """Return the status file's bytes, or None while it is still absent/empty."""
+    try:
+        raw = transport.read_file(path)
+    except ValueError:
+        return None  # not finished yet: the file does not exist
+    return raw if raw.strip() else None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     password = read_password(args)
     try:
+        if getattr(args, "wait", False):
+            return run_waited(args, password)
         with DecoTransport.connect(args.host, args.email, password, args.port) as transport:
-            output = transport.run_command_capture(args.command)
+            dispatch(args, transport)
     except TimeoutError:
         sys.exit("error: timed out waiting for the device")
     except (OSError, paramiko.SSHException, ValueError) as exc:
         sys.exit(f"error: {exc}")
-    sys.stdout.buffer.write(output)
-    sys.stdout.buffer.flush()
     return 0
 
 
